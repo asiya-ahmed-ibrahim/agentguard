@@ -327,7 +327,7 @@ describe("7. simulation returns an error", () => {
 
     const a = await inspectTransaction(b64, { connection: mockSimulation({ err: "AccountNotFound", logs: null }).client });
     assert.equal(a.simulation.success, false);
-    assert.equal(a.simulation.error, '"AccountNotFound"');
+   assert.equal(a.simulation.error, "AccountNotFound");
     assert.deepEqual(a.simulation.logs, []);
 
     const b = await inspectTransaction(b64, {

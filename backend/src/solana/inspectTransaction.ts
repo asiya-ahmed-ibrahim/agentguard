@@ -237,7 +237,12 @@ async function simulate(
     ]);
     const { err, logs } = response.value;
     if (err !== null && err !== undefined) {
-      return { attempted: true, success: false, error: safeStringify(err), logs: logs ?? [] };
+      return {
+  attempted: true,
+  success: false,
+  error: typeof err === "string" ? err : safeStringify(err),
+  logs: logs ?? [],
+};
     }
     return { attempted: true, success: true, error: null, logs: logs ?? [] };
   } catch (e) {
