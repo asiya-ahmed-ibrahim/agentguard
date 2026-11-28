@@ -1,122 +1,155 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
-import './App.css'
+import { useEffect, useState } from 'react';
+import { Bell, ChevronDown, Command, ShieldCheck } from 'lucide-react';
+import type { EvaluateRequest, EvaluateResponse } from '../../shared/contracts';
+import { ActivityPage } from './components/ActivityPage';
+import { InspectorPage } from './components/InspectorPage';
+import { IntentPage } from './components/IntentPage';
+import { OverviewPage } from './components/OverviewPage';
+import { PoliciesPage } from './components/PoliciesPage';
+import { SettingsPage } from './components/SettingsPage';
+import { Sidebar, type PageKey } from './components/Sidebar';
+import './App.css';
 
-function App() {
-  const [count, setCount] = useState(0)
+type HealthResponse = {
+  status?: string;
+  service?: string;
+  network?: string;
+};
+
+const pageTitles: Record<PageKey, { title: string; subtitle: string }> = {
+  overview: {
+    title: 'Security overview',
+    subtitle: 'Monitor transaction evaluations across your agent workflow.',
+  },
+  inspector: {
+    title: 'Transaction inspector',
+    subtitle: 'Compare a proposed Devnet transaction with the user’s request.',
+  },
+  intent: {
+    title: 'Intent verification',
+    subtitle: 'Review requested details against what the transaction actually does.',
+  },
+  policies: {
+    title: 'Security policies',
+    subtitle: 'Understand the deterministic checks applied before approval.',
+  },
+  activity: {
+    title: 'Evaluation activity',
+    subtitle: 'Review saved transaction decisions from the backend.',
+  },
+  settings: {
+    title: 'Settings',
+    subtitle: 'Check your backend connection and local environment.',
+  },
+};
+
+export default function App() {
+  const [activePage, setActivePage] = useState<PageKey>('overview');
+  const [lastRequest, setLastRequest] = useState<EvaluateRequest | null>(null);
+  const [lastResult, setLastResult] = useState<EvaluateResponse | null>(null);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [healthError, setHealthError] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    fetch('/api/health', { signal: controller.signal })
+      .then((response) => {
+        if (!response.ok) {
+          throw new Error('Health request failed');
+        }
+        return response.json() as Promise<HealthResponse>;
+      })
+      .then((data) => setHealth(data))
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          setHealthError(true);
+          console.error(error);
+        }
+      });
+
+    return () => controller.abort();
+  }, []);
+
+  const page = pageTitles[activePage];
+  const backendStatus = healthError
+    ? 'Backend: unavailable'
+    : health
+      ? `Backend: ${health.status ?? 'connected'}`
+      : 'Backend: checking...';
 
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.tsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
+    <div className="app-shell">
+      <Sidebar activePage={activePage} onNavigate={setActivePage} />
+      <div className="main-column">
+        <header className="topbar">
+          <div className="breadcrumb">
+            <span>AgentGuard</span>
+            <span className="crumb-slash">/</span>
+            <b>{page.title}</b>
+          </div>
+          <div className="topbar-actions">
+            <div className="environment-pill">
+              <span className="live-dot" /> DEVNET
+            </div>
+            <button className="icon-button" aria-label="Notifications">
+              <Bell size={18} />
+              <i />
+            </button>
+            <div className="user-menu">
+              <span className="user-avatar"><Command size={15} /></span>
+              <span>Local workspace</span>
+              <ChevronDown size={15} />
+            </div>
+          </div>
+        </header>
 
-      <div className="ticks"></div>
+        <main className="page-content">
+          <div className="page-heading">
+            <div>
+              <div className="eyebrow">
+                <ShieldCheck size={14} /> AGENT SECURITY CONSOLE
+              </div>
+              <h1>{page.title}</h1>
+              <p>{page.subtitle}</p>
+            </div>
+            <div className="page-heading-meta">
+              <span>{backendStatus}</span>
+              <span className="secure-mark">
+                <span className="live-dot" /> DEVNET ONLY
+              </span>
+            </div>
+          </div>
 
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
+          {activePage === 'overview' && (
+            <OverviewPage onNavigate={setActivePage} lastResult={lastResult} />
+          )}
+          {activePage === 'inspector' && (
+            <InspectorPage
+              onResult={(request, result) => {
+                setLastRequest(request);
+                setLastResult(result);
+              }}
+            />
+          )}
+          {activePage === 'intent' && (
+            <IntentPage
+              request={lastRequest}
+              result={lastResult}
+              onInspect={() => setActivePage('inspector')}
+            />
+          )}
+          {activePage === 'policies' && <PoliciesPage />}
+          {activePage === 'activity' && <ActivityPage />}
+          {activePage === 'settings' && <SettingsPage />}
+        </main>
 
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
-  )
+        <footer className="app-footer">
+          <span>AgentGuard MVP</span>
+          <span>Native SOL transfers · Solana Devnet</span>
+          <span>Never sign unless the backend returns ALLOW</span>
+        </footer>
+      </div>
+    </div>
+  );
 }
-
-export default App

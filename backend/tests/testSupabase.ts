@@ -36,6 +36,7 @@ async function testSupabase() {
         const evaluation = await saveEvaluation({
             decision,
             intent_match: decision === "ALLOW",
+            intent_status: decision === "ALLOW" ? "MATCH" : decision === "BLOCK" ? "MISMATCH" : "UNCERTAIN",
 
             user_intent: {
                 test_data: true,
