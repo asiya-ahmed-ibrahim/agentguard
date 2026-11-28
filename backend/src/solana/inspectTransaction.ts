@@ -1,315 +1,168 @@
-import {
-  PACKET_DATA_SIZE,
-  SystemInstruction,
-  SystemProgram,
-  TransactionInstruction,
-  VersionedTransaction,
-} from "@solana/web3.js";
-import type {
-  PublicKey,
-  RpcResponseAndContext,
-  SimulatedTransactionResponse,
-  SimulateTransactionConfig,
-} from "@solana/web3.js";
-import { getDevnetConnection } from "./connection";
-import { TX_TYPE } from "./types";
-import type { TransactionInspection } from "./types";
+import { Connection, MessageCompiledInstruction, VersionedTransaction } from '@solana/web3.js';
+import type { TransactionInspection } from '../../../shared/contracts';
 
+export const PROGRAM_IDS = {
+  SYSTEM: '11111111111111111111111111111111',
+  TOKEN: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+  COMPUTE_BUDGET: 'ComputeBudget111111111111111111111111111111',
+  MEMO: 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr',
+  // Jupiter aggregator v6 - verify against Jupiter docs before relying on it
+  JUPITER_V6: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+} as const;
+
+const BENIGN_PROGRAMS = new Set<string>([PROGRAM_IDS.COMPUTE_BUDGET, PROGRAM_IDS.MEMO]);
+const SWAP_PROGRAMS = new Set<string>([PROGRAM_IDS.JUPITER_V6]);
 const LAMPORTS_PER_SOL = 1_000_000_000;
-const DEFAULT_SIMULATION_TIMEOUT_MS = 15_000;
+const RPC_URL = process.env.SOLANA_RPC_URL ?? 'https://api.devnet.solana.com';
 
-/** Anything with simulateTransaction. The real Devnet Connection fits; tests pass a mock. */
-export interface SimulationClient {
-  simulateTransaction(
-    transaction: VersionedTransaction,
-    config?: SimulateTransactionConfig,
-  ): Promise<RpcResponseAndContext<SimulatedTransactionResponse>>;
+/** Thrown for malformed / undeserializable transaction data (the controller maps this to HTTP 400). */
+export class InvalidTransactionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidTransactionError';
+  }
 }
 
-export interface InspectOptions {
-  /** Defaults to the Devnet connection. Mainly for tests. */
-  connection?: SimulationClient;
-  simulationTimeoutMs?: number;
+// ---- Solana connection (Devnet by default) ----
+type SimConnection = Pick<Connection, 'simulateTransaction'>;
+let connection: SimConnection | null = null;
+
+export function getConnection(): SimConnection {
+  if (!connection) connection = new Connection(RPC_URL, 'confirmed');
+  return connection;
+}
+/** For tests or custom RPC injection. */
+export function setSolanaConnection(c: SimConnection | null): void {
+  connection = c;
 }
 
-type Simulation = TransactionInspection["simulation"];
-
-const NOT_ATTEMPTED: Simulation = { attempted: false, success: null, error: null, logs: [] };
-
-// ---------- helpers ----------
-
-/** Strict Base64: standard alphabet, correct padding, and it must round-trip exactly. */
-function decodeStrictBase64(input: string): Uint8Array | null {
-  const value = input.trim();
-  if (value.length === 0 || value.length % 4 !== 0) return null;
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
-  const bytes = Buffer.from(value, "base64");
-  if (bytes.toString("base64") !== value) return null;
-  return new Uint8Array(bytes);
-}
-
-/** JSON.stringify that does not crash on bigint (RPC errors can contain them). */
-function safeStringify(value: unknown): string {
+function parse(base64: string): VersionedTransaction {
+  if (typeof base64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 !== 0) {
+    throw new InvalidTransactionError('transactionBase64 is not valid base64');
+  }
   try {
-    return JSON.stringify(value, (_key, v) => (typeof v === "bigint" ? v.toString() : v)) ?? String(value);
+    const tx = VersionedTransaction.deserialize(Buffer.from(base64, 'base64'));
+    if (tx.message.compiledInstructions.length === 0) throw new Error('empty');
+    return tx;
   } catch {
-    return String(value);
+    throw new InvalidTransactionError('Could not deserialize transaction: malformed or empty transaction data');
   }
 }
 
-function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : safeStringify(e);
+interface Classified {
+  solTransfers: { from: string; to: string; sol: number }[];
+  splTransfers: { mint: string | null }[];
+  swaps: number;
+  unsupported: string[]; // human-readable descriptions
+  benign: number;
 }
 
-function result(
-  partial: Partial<TransactionInspection> & Pick<TransactionInspection, "transactionType">,
-): TransactionInspection {
-  return {
-    supported: false,
-    sender: null,
-    recipient: null,
-    asset: null,
-    amountSol: null,
-    programIds: [],
-    simulation: { ...NOT_ATTEMPTED },
-    warnings: [],
-    ...partial,
-  };
-}
-
-// ---------- message analysis (no network) ----------
-
-type Analysis = Pick<
-  TransactionInspection,
-  "supported" | "transactionType" | "sender" | "recipient" | "asset" | "amountSol" | "programIds" | "warnings"
->;
-
-function unsupported(programIds: string[], warnings: string[]): Analysis {
-  return {
-    supported: false,
-    transactionType: TX_TYPE.UNSUPPORTED,
-    sender: null,
-    recipient: null,
-    asset: null,
-    amountSol: null,
-    programIds,
-    warnings,
-  };
-}
-
-function analyze(tx: VersionedTransaction): Analysis {
-  const message = tx.message;
-
-  if (message.version !== "legacy" && message.version !== 0) {
-    return unsupported([], [
-      `Transaction message version "${String(message.version)}" is not supported; nothing was inspected.`,
-    ]);
-  }
-
-  const keys: PublicKey[] = message.staticAccountKeys;
-  const instructions = message.compiledInstructions;
-  const warnings: string[] = [];
-
-  if (message.addressTableLookups && message.addressTableLookups.length > 0) {
-    warnings.push("Transaction uses address lookup tables; accounts loaded from them are not resolved.");
-  }
-
-  if (instructions.length === 0) {
-    return unsupported([], [...warnings, "Transaction contains no instructions."]);
-  }
-
-  // Collect program IDs (only from accounts we can actually resolve).
-  const programIds: string[] = [];
-  for (const ix of instructions) {
-    const programKey = keys[ix.programIdIndex];
-    if (!programKey) {
-      return unsupported(programIds, [...warnings, "An instruction references a program that could not be resolved."]);
+function classify(ixs: MessageCompiledInstruction[], keys: string[]): Classified {
+  const out: Classified = { solTransfers: [], splTransfers: [], swaps: 0, unsupported: [], benign: 0 };
+  for (const ix of ixs) {
+    const programId = keys[ix.programIdIndex];
+    const accounts = ix.accountKeyIndexes.map((i) => keys[i]);
+    if (!programId || accounts.some((a) => a === undefined)) {
+      out.unsupported.push('Instruction uses address-lookup-table accounts, which are not resolved in this version');
+      continue;
     }
-    const id = programKey.toBase58();
-    if (!programIds.includes(id)) programIds.push(id);
-  }
+    const data = Buffer.from(ix.data);
 
-  // MVP rule: exactly ONE instruction, and it must be a System Program transfer.
-  if (instructions.length !== 1) {
-    return unsupported(programIds, [
-      ...warnings,
-      `Transaction has ${instructions.length} instructions; only a single native SOL transfer is supported.`,
-    ]);
-  }
-
-  const ix = instructions[0];
-  const programKey = keys[ix.programIdIndex];
-  if (!programKey.equals(SystemProgram.programId)) {
-    return unsupported(programIds, [
-      ...warnings,
-      `Instruction uses program ${programKey.toBase58()}, which is not supported.`,
-    ]);
-  }
-
-  const accountKeys: PublicKey[] = [];
-  for (const index of ix.accountKeyIndexes) {
-    const key = keys[index];
-    if (!key) {
-      return unsupported(programIds, [...warnings, "Instruction accounts could not be fully resolved."]);
+    if (programId === PROGRAM_IDS.SYSTEM) {
+      // SystemInstruction::Transfer = 2, then u64 lamports
+      if (data.length === 12 && data.readUInt32LE(0) === 2 && accounts.length >= 2) {
+        out.solTransfers.push({ from: accounts[0], to: accounts[1], sol: Number(data.readBigUInt64LE(4)) / LAMPORTS_PER_SOL });
+      } else {
+        const idx = data.length >= 4 ? data.readUInt32LE(0) : 'unknown';
+        out.unsupported.push(`Unsupported System Program instruction (index ${idx})`);
+      }
+    } else if (programId === PROGRAM_IDS.TOKEN) {
+      const op = data.length ? data[0] : -1;
+      if (op === 3 && data.length === 9) out.splTransfers.push({ mint: null });
+      else if (op === 12 && data.length === 10 && accounts.length >= 4) out.splTransfers.push({ mint: accounts[1] });
+      else out.unsupported.push(`Unsupported Token Program instruction (opcode ${op}) - approvals/authority changes are not allowed`);
+    } else if (SWAP_PROGRAMS.has(programId)) {
+      out.swaps += 1;
+    } else if (BENIGN_PROGRAMS.has(programId)) {
+      out.benign += 1;
+    } else {
+      out.unsupported.push(`Instruction from unrecognised program ${programId}`);
     }
-    accountKeys.push(key);
   }
-
-  const instruction = new TransactionInstruction({
-    programId: programKey,
-    keys: accountKeys.map((pubkey, i) => ({
-      pubkey,
-      isSigner: ix.accountKeyIndexes[i] < message.header.numRequiredSignatures,
-      isWritable: true,
-    })),
-    data: Buffer.from(ix.data),
-  });
-
-  let instructionType: string;
-  try {
-    instructionType = SystemInstruction.decodeInstructionType(instruction);
-  } catch (e) {
-    return unsupported(programIds, [...warnings, `System Program instruction could not be decoded: ${errorMessage(e)}`]);
-  }
-  if (instructionType !== "Transfer") {
-    return unsupported(programIds, [
-      ...warnings,
-      `System Program instruction "${instructionType}" is not supported; only "Transfer" is.`,
-    ]);
-  }
-
-  let decoded: { fromPubkey: PublicKey; toPubkey: PublicKey; lamports: bigint };
-  try {
-    decoded = SystemInstruction.decodeTransfer(instruction);
-  } catch (e) {
-    return unsupported(programIds, [...warnings, `Transfer instruction could not be decoded: ${errorMessage(e)}`]);
-  }
-
-  if (decoded.lamports > BigInt(Number.MAX_SAFE_INTEGER)) {
-    return unsupported(programIds, [
-      ...warnings,
-      "Transfer amount is too large to represent exactly; amount was not reported.",
-    ]);
-  }
-
-  const sender = decoded.fromPubkey.toBase58();
-  const senderIndex = ix.accountKeyIndexes[0];
-  if (senderIndex >= message.header.numRequiredSignatures) {
-    warnings.push("Sender is not a required signer of this transaction.");
-  }
-  if (!keys[0].equals(decoded.fromPubkey)) {
-    warnings.push("Fee payer is different from the sender.");
-  }
-  if (decoded.lamports === 0n) {
-    warnings.push("Transfer amount is 0.");
-  }
-
-  return {
-    supported: true,
-    transactionType: TX_TYPE.SOL_TRANSFER,
-    sender,
-    recipient: decoded.toPubkey.toBase58(),
-    asset: "SOL",
-    amountSol: Number(decoded.lamports) / LAMPORTS_PER_SOL,
-    programIds,
-    warnings,
-  };
+  return out;
 }
 
-// ---------- simulation (Devnet RPC, read-only) ----------
-
-async function simulate(
-  tx: VersionedTransaction,
-  client: SimulationClient,
-  timeoutMs: number,
-): Promise<Simulation> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+async function simulate(tx: VersionedTransaction): Promise<TransactionInspection['simulation']> {
   try {
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`Simulation timed out after ${timeoutMs} ms`)), timeoutMs);
+    const { value } = await getConnection().simulateTransaction(tx, {
+      sigVerify: false, // agent-proposed transactions are not signed yet
+      replaceRecentBlockhash: true,
+      commitment: 'confirmed',
     });
-    // sigVerify:false  -> unsigned transactions can be simulated.
-    // replaceRecentBlockhash:true -> an old or missing blockhash does not fail the simulation.
-    // Consequence: success does NOT prove the original blockhash/signatures are valid.
-    const response = await Promise.race([
-      client.simulateTransaction(tx, { sigVerify: false, replaceRecentBlockhash: true, commitment: "confirmed" }),
-      timeout,
-    ]);
-    const { err, logs } = response.value;
-    if (err !== null && err !== undefined) {
-      return {
-  attempted: true,
-  success: false,
-  error: typeof err === "string" ? err : safeStringify(err),
-  logs: logs ?? [],
-};
-    }
-    return { attempted: true, success: true, error: null, logs: logs ?? [] };
+    return {
+      attempted: true,
+      success: !value.err,
+      error: value.err ? JSON.stringify(value.err) : null,
+      logs: value.logs ?? [],
+    };
   } catch (e) {
-    // The RPC gave no verdict (network error, timeout, RPC error): result unknown, NOT a failure.
-    return { attempted: true, success: null, error: `Simulation could not be completed: ${errorMessage(e)}`, logs: [] };
-  } finally {
-    if (timer) clearTimeout(timer);
+    // RPC trouble: we could not verify, which is different from "the chain says it fails".
+    return { attempted: true, success: null, error: e instanceof Error ? e.message : String(e), logs: [] };
   }
 }
-
-// ---------- public API ----------
 
 /**
- * Decodes a serialized Solana transaction (Base64) and simulates it on Devnet.
- * Never signs or sends anything. Decoding alone does not prove a transaction is safe.
+ * Agreed shared interface. Decodes a base64 serialized Solana transaction, extracts what it does,
+ * and simulates it. Throws InvalidTransactionError for malformed data.
+ * Never claims `supported: true` unless the transaction is exactly one native SOL transfer
+ * (plus optional compute-budget / memo instructions).
  */
-export async function inspectTransaction(
-  transactionBase64: string,
-  options: InspectOptions = {},
-): Promise<TransactionInspection> {
-  if (typeof transactionBase64 !== "string") {
-    return result({
-      transactionType: TX_TYPE.INVALID,
-      warnings: ["Input is not a string.", "Simulation skipped: transaction could not be decoded."],
-    });
+export async function inspectTransaction(transactionBase64: string): Promise<TransactionInspection> {
+  const tx = parse(transactionBase64);
+  const keys = tx.message.staticAccountKeys.map((k) => k.toBase58());
+  const feePayer = keys[0] ?? null;
+  const c = classify(tx.message.compiledInstructions, keys);
+
+  const programIds = [
+    ...new Set(
+      tx.message.compiledInstructions.map((ix) => keys[ix.programIdIndex]).filter((p): p is string => Boolean(p)),
+    ),
+  ];
+  const warnings: string[] = [...c.unsupported];
+  const simulation = await simulate(tx);
+  if (simulation.success === false) warnings.push(`Simulation failed: ${simulation.error}`);
+  if (simulation.success === null) warnings.push(`Simulation could not be completed: ${simulation.error}`);
+
+  const base = { programIds, simulation };
+
+  // Exactly one SOL transfer, nothing else of consequence
+  if (c.unsupported.length === 0 && c.solTransfers.length === 1 && c.splTransfers.length === 0 && c.swaps === 0) {
+    const t = c.solTransfers[0];
+    return { supported: true, transactionType: 'SOL_TRANSFER', sender: t.from, recipient: t.to, asset: 'SOL', amountSol: t.sol, warnings, ...base };
   }
 
-  const bytes = decodeStrictBase64(transactionBase64);
-  if (!bytes) {
-    return result({
-      transactionType: TX_TYPE.INVALID,
-      warnings: ["Input is not valid Base64.", "Simulation skipped: transaction could not be decoded."],
-    });
+  // Single token transfer: detected, but recipient/amount are not decoded in this version
+  if (c.unsupported.length === 0 && c.solTransfers.length === 0 && c.splTransfers.length === 1 && c.swaps === 0) {
+    warnings.push('SPL token transfer detected; recipient and amount are not decoded in this version');
+    return { supported: false, transactionType: 'SPL_TOKEN_TRANSFER', sender: feePayer, recipient: null, asset: c.splTransfers[0].mint, amountSol: null, warnings, ...base };
   }
 
-  if (bytes.length > PACKET_DATA_SIZE) {
-    return result({
-      transactionType: TX_TYPE.INVALID,
-      warnings: [
-        `Transaction is ${bytes.length} bytes, above the Solana limit of ${PACKET_DATA_SIZE} bytes.`,
-        "Simulation skipped: transaction could not be decoded.",
-      ],
-    });
+  // Single recognised swap router call
+  if (c.unsupported.length === 0 && c.solTransfers.length === 0 && c.splTransfers.length === 0 && c.swaps === 1) {
+    warnings.push('Swap detected; amounts cannot be verified from instruction data');
+    return { supported: false, transactionType: 'SWAP', sender: feePayer, recipient: null, asset: null, amountSol: null, warnings, ...base };
   }
 
-  let tx: VersionedTransaction;
-  try {
-    tx = VersionedTransaction.deserialize(bytes);
-  } catch (e) {
-    return result({
-      transactionType: TX_TYPE.INVALID,
-      warnings: [
-        `Could not deserialize as a Solana transaction: ${errorMessage(e)}`,
-        "Simulation skipped: transaction could not be decoded.",
-      ],
-    });
+  const valueActions = c.solTransfers.length + c.splTransfers.length + c.swaps;
+  if (valueActions === 0 && c.unsupported.length === 0) {
+    warnings.push('No recognised value transfer found in transaction');
+    return { supported: false, transactionType: 'UNKNOWN', sender: feePayer, recipient: null, asset: null, amountSol: null, warnings, ...base };
   }
 
-  let analysis: Analysis;
-  try {
-    analysis = analyze(tx);
-  } catch (e) {
-    analysis = unsupported([], [`Transaction could not be inspected: ${errorMessage(e)}`]);
-  }
-
-  const client = options.connection ?? getDevnetConnection();
-  const simulation = await simulate(tx, client, options.simulationTimeoutMs ?? DEFAULT_SIMULATION_TIMEOUT_MS);
-
-  return { ...analysis, simulation };
+  // Multiple or mixed actions: list every SOL transfer so a reviewer can see what was smuggled in.
+  for (const t of c.solTransfers) warnings.push(`SOL transfer of ${t.sol} SOL from ${t.from} to ${t.to}`);
+  if (c.splTransfers.length) warnings.push(`${c.splTransfers.length} SPL token transfer(s) present`);
+  if (c.swaps) warnings.push(`${c.swaps} swap instruction(s) present`);
+  warnings.push('Transaction combines multiple or unsupported actions');
+  return { supported: false, transactionType: 'COMPLEX', sender: feePayer, recipient: null, asset: null, amountSol: null, warnings, ...base };
 }
