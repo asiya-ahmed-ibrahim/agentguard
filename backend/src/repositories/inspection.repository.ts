@@ -1,5 +1,5 @@
 
-import { supabase } from "../config/database";
+import { supabase } from '../config/supabase';
 
 export async function saveInspection(
   agentId: string,

@@ -42,6 +42,7 @@ export async function saveEvaluation(
         .insert({
             decision: evaluation.decision,
             intent_match: evaluation.intent_match,
+            intent_status: evaluation.intent_status,
             user_intent: evaluation.user_intent,
             transaction_inspection: evaluation.transaction_inspection,
             reasons: evaluation.reasons,

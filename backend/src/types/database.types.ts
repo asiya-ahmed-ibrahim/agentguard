@@ -1,6 +1,8 @@
 
 export type Decision = "ALLOW" | "REVIEW" | "BLOCK";
 
+export type IntentStatus = 'MATCH' | 'MISMATCH' | 'UNCERTAIN';
+
 export type Json =
     | string
     | number
@@ -16,6 +18,8 @@ export interface Evaluation {
     decision: Decision;
 
     intent_match: boolean;
+
+    intent_status: IntentStatus;
 
     user_intent: Json;
 
@@ -40,6 +44,8 @@ export interface EvaluationInput {
     reasons: string[];
 
     simulation_attempted: boolean;
+
+    intent_status: IntentStatus;
 
     simulation_success: boolean | null;
 }

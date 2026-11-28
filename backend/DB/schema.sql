@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS public.evaluations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     decision VARCHAR(16) NOT NULL CHECK (decision IN ('ALLOW', 'REVIEW', 'BLOCK')),
     intent_match BOOLEAN NOT NULL DEFAULT false,
+    intent_status TEXT NOT NULL DEFAULT 'UNCERTAIN' CHECK (intent_status IN ('MATCH', 'MISMATCH', 'UNCERTAIN')),
     user_intent JSONB NOT NULL DEFAULT '{}'::jsonb,
     transaction_inspection JSONB NOT NULL DEFAULT '{}'::jsonb,
     reasons TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
@@ -17,6 +18,7 @@ CREATE TABLE IF NOT EXISTS public.evaluations (
 ALTER TABLE public.evaluations
     ADD COLUMN IF NOT EXISTS decision VARCHAR(16) NOT NULL DEFAULT 'ALLOW',
     ADD COLUMN IF NOT EXISTS intent_match BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS intent_status TEXT NOT NULL DEFAULT 'UNCERTAIN' CHECK (intent_status IN ('MATCH', 'MISMATCH', 'UNCERTAIN')),
     ADD COLUMN IF NOT EXISTS user_intent JSONB NOT NULL DEFAULT '{}'::jsonb,
     ADD COLUMN IF NOT EXISTS transaction_inspection JSONB NOT NULL DEFAULT '{}'::jsonb,
     ADD COLUMN IF NOT EXISTS reasons TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
@@ -48,7 +50,6 @@ INSERT INTO public.policies (max_transfer_sol)
 SELECT 1.0
 WHERE NOT EXISTS (SELECT 1 FROM public.policies);
 
-
 ALTER TABLE public.policies
     ADD COLUMN IF NOT EXISTS review_unsupported_transactions BOOLEAN NOT NULL DEFAULT true,
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -57,7 +58,6 @@ UPDATE public.policies
 SET
     review_unsupported_transactions = COALESCE(review_unsupported_transactions, true),
     updated_at = NOW();
-
 
 -- Refresh Supabase PostgREST schema cache
 NOTIFY pgrst, 'reload schema';

@@ -6,6 +6,8 @@ import { solToLamports, verifyIntent } from '../security/intentVerifier';
 import { evaluatePolicy, loadPolicyConfig } from '../security/policyEngine';
 import type { PolicyConfig } from '../security/types';
 import { InvalidTransactionError, inspectTransaction } from '../solana/inspectTransaction';
+import { saveEvaluation } from '../repositories/evaluationHistoryRepository';
+import type { Json } from '../types/database.types';
 
 export interface EvaluateDeps {
   inspect: (transactionBase64: string) => Promise<TransactionInspection>;
@@ -99,7 +101,19 @@ export function createEvaluateController(overrides: Partial<EvaluateDeps> = {}) 
         inspection,
         evaluatedAt: new Date().toISOString(),
       };
-      res.json(body);
+      await saveEvaluation({
+  decision: body.decision,
+  intent_match: body.intentMatch,
+  intent_status: body.intentStatus,
+  user_intent: JSON.parse(JSON.stringify(userIntent)) as Json,
+  transaction_inspection: JSON.parse(JSON.stringify(inspection)) as Json,
+  reasons: body.reasons,
+  simulation_attempted: inspection.simulation.attempted,
+  simulation_success: inspection.simulation.success,
+});
+
+res.json(body);
+      // res.json(body);
     } catch (e) {
       next(e);
     }
